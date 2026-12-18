@@ -119,7 +119,9 @@ jobs:
           if [[ "${build_configs}" == "null" ]]; then
             build_configs='["devel", "qa", "gold"]'
           fi
+          other_build_configs=$(echo "${build_configs}" | jq -cr 'map(select(. != "devel" and . != "qa"))')
           echo "build_configs=${build_configs}" >> "${GITHUB_OUTPUT}"
+          echo "other_build_configs=${other_build_configs}" >> "${GITHUB_OUTPUT}"
       - name: Set platform extra includes
         id: set-includes
         shell: bash
@@ -375,6 +377,7 @@ jobs:
       build_runners: ${{ steps.set-build-runners.outputs.build_runners }}
       targets: ${{ steps.set-targets.outputs.targets }}
       build_configs: ${{ steps.set-build-configs.outputs.build_configs }}
+      other_build_configs: ${{ steps.set-build-configs.outputs.other_build_configs }}
       includes: ${{ steps.set-includes.outputs.includes }}
       docker_content_sha: ${{ steps.set-docker-hash.outputs.docker_content_sha }}
       gtest_shards: ${{ steps.set-gtest-shards.outputs.gtest_shards }}
@@ -475,8 +478,9 @@ jobs:
     outputs:
       docker_tag: ${{ steps.build-docker-image.outputs.docker_tag }}
 
-  build:
+  build-devel:
     needs: [initialize, docker-build-image]
+    if: contains(fromJson(needs.initialize.outputs.build_configs), 'devel')
     permissions:
       contents: write
     runs-on: ${{ fromJSON(needs.initialize.outputs.build_runners) }}
@@ -488,7 +492,7 @@ jobs:
       matrix:
         platform: ${{ fromJson(needs.initialize.outputs.platforms) }}
         include: ${{ fromJson(needs.initialize.outputs.includes) }}
-        config: ${{ fromJson(needs.initialize.outputs.build_configs) }}
+        config: [devel]
     container:
       image: ${{ needs.docker-build-image.outputs.docker_tag }}
       options: --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
@@ -508,9 +512,6 @@ jobs:
         run: |
           set -x
           if [[ -w /__w/_temp/ ]]; then
-            # We want temp folder to be on tmpfs which makes workloads faster.
-            # However, dind container ends up having / folder mounted on overlay
-            # filesystem, whereas /__w which contains Cobalt source code is on tmpfs.
             echo "TMPDIR=/__w/_temp" >> "${GITHUB_ENV}"
           else
             echo "TMPDIR=${RUNNER_TEMP}" >> "${GITHUB_ENV}"
@@ -521,82 +522,140 @@ jobs:
           fetch-depth: 1
           filter: blob:none
           sparse-checkout: ${{ env.CI_ESSENTIALS }}
-      - name: Prepare OverlayFS Workspace
-        id: overlay_workspace
-        if: ${{ !contains(matrix.platform, 'tvos') }}
-        uses: ./.github/actions/overlay_workspace
-        with:
-          path: cobalt
-          platform: ${{ matrix.platform || inputs.platform }}
-          use_gcloud: true
-
-      - name: Runner Cache Hot
-        if: ${{ !contains(matrix.platform, 'tvos') && steps.overlay_workspace.outputs.cache_hit == 'true' }}
-        shell: bash
-        run: echo "Golden workspace found on SSD."
-      - name: Runner Cache Cold
-        if: ${{ !contains(matrix.platform, 'tvos') && steps.overlay_workspace.outputs.cache_hit != 'true' }}
-        shell: bash
-        run: echo "Golden workspace missing or corrupted. Triggered full initialization sync."
-
-      - name: Checkout
-        uses: ./.github/actions/checkout
-        with:
-          path: cobalt/src
-          ref: ${{ github.sha }}
-          # Set fetch-depth to 2 to make checkout faster for pull requests and cobalt_sandbox repo.
-          # Set fetch-dept to 0 for non pull request workflows in production repo which is needed
-          # to properly calculate build id.
-          fetch_depth: ${{ ( github.event_name == 'pull_request' || github.repository == 'youtube/cobalt_sandbox' ) && 2 || 0 }}
-          use_cache: true
-
-      - name: Set Up Depot Tools
-        id: setup-depot-tools
-        uses: ./.github/actions/depot_tools
-        with:
-          use_gcloud: true
-
-      - name: Build Cobalt
+      - name: Build and Upload
         id: build
-        uses: ./.github/actions/build
-        # TODO(bug?): android debug builds are broken.
-        if: ${{ ! (contains(matrix.platform, 'android') && matrix.config == 'debug') }}
+        uses: ./.github/actions/build_and_upload
         with:
           targets: ${{ needs.initialize.outputs.targets }}
-          test_targets_json_file: out/${{ matrix.platform }}_${{ matrix.config }}/test_targets.json
           enable_sccache: ${{ needs.initialize.outputs.enable_sccache == 'true' }}
           sccache_gcs_key: ${{ secrets.sccache_gcs_key }}
+          test_package: ${{ needs.initialize.outputs.test_package == 'true' }}
+          test_e2e: ${{ needs.initialize.outputs.test_e2e == 'true' }}
+          test_yts: ${{ needs.initialize.outputs.test_yts == 'true' }}
+          test_on_host: ${{ needs.initialize.outputs.test_on_host == 'true' }}
+          web_tests: ${{ needs.initialize.outputs.web_tests == 'true' }}
+          test_on_device: ${{ needs.initialize.outputs.test_on_device == 'true' }}
+          run_api_leak_detector: ${{ inputs.run_api_leak_detector }}
 
-      - name: Release Package
-        if: steps.build.outputs.skip != 'true' && (matrix.config == 'qa' || matrix.config == 'gold') && (needs.initialize.outputs.test_package == 'true' || needs.initialize.outputs.test_e2e == 'true' || needs.initialize.outputs.test_yts == 'true')
-        uses: ./.github/actions/package
+  build-qa:
+    needs: [initialize, docker-build-image]
+    if: contains(fromJson(needs.initialize.outputs.build_configs), 'qa')
+    permissions:
+      contents: write
+    runs-on: ${{ fromJSON(needs.initialize.outputs.build_runners) }}
+    name: ${{ matrix.name }}_${{ matrix.config }}
+    outputs:
+      skip: ${{ steps.build.outputs.skip }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJson(needs.initialize.outputs.platforms) }}
+        include: ${{ fromJson(needs.initialize.outputs.includes) }}
+        config: [qa]
+    container:
+      image: ${{ needs.docker-build-image.outputs.docker_tag }}
+      options: --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
+      volumes:
+        - /runner-cache:/runner-cache
+    env:
+      TEST_ARTIFACTS_KEY: ${{ github.workflow }}/${{ github.run_number }}/${{ matrix.platform }}
+      DEPOT_TOOLS_UPDATE: 0
+      DEPOT_TOOLS_REPORT_BUILD: 0
+      DEPOT_TOOLS_COLLECT_METRICS: 0
+      DEPOT_TOOLS_METRICS: 0
+      IS_CI: 1
+      VPYTHON_VIRTUALENV_ROOT: /runner-cache/vpython
+    steps:
+      - name: Set TMPDIR
+        shell: bash
+        run: |
+          set -x
+          if [[ -w /__w/_temp/ ]]; then
+            echo "TMPDIR=/__w/_temp" >> "${GITHUB_ENV}"
+          else
+            echo "TMPDIR=${RUNNER_TEMP}" >> "${GITHUB_ENV}"
+          fi
+      - name: Restore CI Essentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          package_dir: out/test-package
-
-      - name: Upload Test Artifacts
-        if: steps.build.outputs.skip != 'true'
-        uses: ./.github/actions/upload_test_artifacts
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: ${{ env.CI_ESSENTIALS }}
+      - name: Build and Upload
+        id: build
+        uses: ./.github/actions/build_and_upload
         with:
-          test_artifacts_key: ${{ env.TEST_ARTIFACTS_KEY }}
-          upload_on_host_test_artifacts: ${{ matrix.config == 'devel' && (needs.initialize.outputs.test_on_host == 'true' || needs.initialize.outputs.web_tests == 'true') }}
-          upload_on_device_test_artifacts: ${{ matrix.config == 'devel' && needs.initialize.outputs.test_on_device == 'true' }}
-          upload_e2e_test_artifacts: ${{ matrix.config == 'qa' && (needs.initialize.outputs.test_e2e == 'true' || needs.initialize.outputs.test_yts == 'true') }}
-          test_targets_json_file: out/${{ matrix.platform }}_${{ matrix.config }}/test_targets.json
-          platform: ${{ matrix.platform }}
-          config: ${{ matrix.config }}
+          targets: ${{ needs.initialize.outputs.targets }}
+          enable_sccache: ${{ needs.initialize.outputs.enable_sccache == 'true' }}
+          sccache_gcs_key: ${{ secrets.sccache_gcs_key }}
+          test_package: ${{ needs.initialize.outputs.test_package == 'true' }}
+          test_e2e: ${{ needs.initialize.outputs.test_e2e == 'true' }}
+          test_yts: ${{ needs.initialize.outputs.test_yts == 'true' }}
+          test_on_host: ${{ needs.initialize.outputs.test_on_host == 'true' }}
+          web_tests: ${{ needs.initialize.outputs.web_tests == 'true' }}
+          test_on_device: ${{ needs.initialize.outputs.test_on_device == 'true' }}
+          run_api_leak_detector: ${{ inputs.run_api_leak_detector }}
 
-      - name: Run API Leak Detector
-        uses: ./.github/actions/api_leak_detector
-        if: inputs.run_api_leak_detector && steps.build.outputs.skip != 'true'
-
-      - name: Run Symbolize Tests
-        uses: ./.github/actions/symbolize_test
-        if: steps.build.outputs.skip != 'true' && matrix.platform == 'linux-x64x11' && matrix.config == 'devel'
+  build:
+    needs: [initialize, docker-build-image]
+    if: needs.initialize.outputs.other_build_configs != '[]'
+    permissions:
+      contents: write
+    runs-on: ${{ fromJSON(needs.initialize.outputs.build_runners) }}
+    name: ${{ matrix.name }}_${{ matrix.config }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJson(needs.initialize.outputs.platforms) }}
+        include: ${{ fromJson(needs.initialize.outputs.includes) }}
+        config: ${{ fromJson(needs.initialize.outputs.other_build_configs) }}
+    container:
+      image: ${{ needs.docker-build-image.outputs.docker_tag }}
+      options: --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
+      volumes:
+        - /runner-cache:/runner-cache
+    env:
+      TEST_ARTIFACTS_KEY: ${{ github.workflow }}/${{ github.run_number }}/${{ matrix.platform }}
+      DEPOT_TOOLS_UPDATE: 0
+      DEPOT_TOOLS_REPORT_BUILD: 0
+      DEPOT_TOOLS_COLLECT_METRICS: 0
+      DEPOT_TOOLS_METRICS: 0
+      IS_CI: 1
+      VPYTHON_VIRTUALENV_ROOT: /runner-cache/vpython
+    steps:
+      - name: Set TMPDIR
+        shell: bash
+        run: |
+          set -x
+          if [[ -w /__w/_temp/ ]]; then
+            echo "TMPDIR=/__w/_temp" >> "${GITHUB_ENV}"
+          else
+            echo "TMPDIR=${RUNNER_TEMP}" >> "${GITHUB_ENV}"
+          fi
+      - name: Restore CI Essentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: ${{ env.CI_ESSENTIALS }}
+      - name: Build and Upload
+        uses: ./.github/actions/build_and_upload
+        with:
+          targets: ${{ needs.initialize.outputs.targets }}
+          enable_sccache: ${{ needs.initialize.outputs.enable_sccache == 'true' }}
+          sccache_gcs_key: ${{ secrets.sccache_gcs_key }}
+          test_package: ${{ needs.initialize.outputs.test_package == 'true' }}
+          test_e2e: ${{ needs.initialize.outputs.test_e2e == 'true' }}
+          test_yts: ${{ needs.initialize.outputs.test_yts == 'true' }}
+          test_on_host: ${{ needs.initialize.outputs.test_on_host == 'true' }}
+          web_tests: ${{ needs.initialize.outputs.web_tests == 'true' }}
+          test_on_device: ${{ needs.initialize.outputs.test_on_device == 'true' }}
+          run_api_leak_detector: ${{ inputs.run_api_leak_detector }}
 
 
   on-device-test:
-    needs: [initialize, build]
-    if: needs.build.outputs.skip != 'true' && needs.initialize.outputs.run_on_device_test == 'true'
+    needs: [initialize, build-devel]
+    if: needs.build-devel.outputs.skip != 'true' && needs.initialize.outputs.run_on_device_test == 'true'
     runs-on: [self-hosted, odt-runner]
     name: ${{ matrix.name }}_on_device_tests
     permissions: {}
@@ -635,11 +694,11 @@ jobs:
           retry_all: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
 
   e2e-test:
-    needs: [initialize, build]
+    needs: [initialize, build-qa]
     # Run E2E tests for presumit.
     # Also, run E2E tests on push and schedule if not explicitly disabled via repo vars.
     if: |
-      needs.build.outputs.skip != 'true' &&
+      needs.build-qa.outputs.skip != 'true' &&
         needs.initialize.outputs.test_e2e == 'true' &&
         (
           (github.event_name == 'pull_request' && github.event.pull_request.draft == false ) ||
@@ -672,11 +731,11 @@ jobs:
           test_device_family: '${{ needs.initialize.outputs.test_device_family}}'
 
   yts-test:
-    needs: [initialize, build]
+    needs: [initialize, build-qa]
     # Run YTS tests via presumit.
     # Also, run YTS tests on push and schedule if not explicitly disabled via repo vars.
     if: |
-      needs.build.outputs.skip != 'true' &&
+      needs.build-qa.outputs.skip != 'true' &&
         needs.initialize.outputs.test_yts == 'true' &&
         (
           (github.event_name == 'pull_request' && github.event.pull_request.draft == false ) ||
@@ -707,10 +766,10 @@ jobs:
           test_targets: '${{ needs.initialize.outputs.yts_test_targets }}'
 
   yts-playback-test:
-    needs: [initialize, build]
+    needs: [initialize, build-qa]
     # Run YTS Playback tests via presumit.
     if: |
-      needs.build.outputs.skip != 'true' &&
+      needs.build-qa.outputs.skip != 'true' &&
         needs.initialize.outputs.test_yts_playback == 'true' &&
       contains(fromJson(needs.initialize.outputs.labels), 'yts_playback_test')
     runs-on: [self-hosted, odt-runner]
@@ -736,8 +795,8 @@ jobs:
           test_targets: '${{ needs.initialize.outputs.yts_playback_test_targets }}'
 
   browser-test-on-host:
-    needs: [initialize, build, docker-unittest-image]
-    if: needs.build.outputs.skip != 'true' && needs.initialize.outputs.run_browser_tests == 'true' && needs.initialize.outputs.test_on_host == 'true'
+    needs: [initialize, build-devel, docker-unittest-image]
+    if: needs.build-devel.outputs.skip != 'true' && needs.initialize.outputs.run_browser_tests == 'true' && needs.initialize.outputs.test_on_host == 'true'
     runs-on: [self-hosted, chrobalt-linux-runner]
     name: ${{ matrix.name }}_browser_tests_on_host
     container:
@@ -767,10 +826,10 @@ jobs:
           gcs_results_path: gs://cobalt-unittest-storage/results/${{ matrix.name }}/${{ github.run_id }}/${{ github.run_attempt }}
 
   yts-wpt-test:
-    needs: [initialize, build]
+    needs: [initialize, build-qa]
     # Run YTS tests via presumit.
     if: |
-      needs.build.outputs.skip != 'true' &&
+      needs.build-qa.outputs.skip != 'true' &&
         needs.initialize.outputs.test_yts_wpt == 'true' &&
         (
           (github.event_name == 'pull_request' && github.event.pull_request.draft == false ) ||
@@ -801,9 +860,9 @@ jobs:
           test_targets: '${{ needs.initialize.outputs.yts_wpt_test_targets }}'
 
   yts-finch-test:
-    needs: [initialize, build]
+    needs: [initialize, build-qa]
     if: |
-      needs.build.outputs.skip != 'true' &&
+      needs.build-qa.outputs.skip != 'true' &&
         needs.initialize.outputs.test_yts_finch == 'true' &&
         (
           (github.event_name == 'pull_request' && github.event.pull_request.draft == false ) ||
@@ -834,8 +893,8 @@ jobs:
           test_targets: '${{ needs.initialize.outputs.yts_finch_test_targets }}'
 
   on-host-test:
-    needs: [initialize, docker-unittest-image, build]
-    if: needs.build.outputs.skip != 'true' && needs.initialize.outputs.test_on_host == 'true'
+    needs: [initialize, docker-unittest-image, build-devel]
+    if: needs.build-devel.outputs.skip != 'true' && needs.initialize.outputs.test_on_host == 'true'
     permissions: {}
     runs-on: [self-hosted, chrobalt-linux-runner]
     name: ${{ matrix.name }}_on_host_tests_${{ matrix.shard }}
@@ -894,8 +953,8 @@ jobs:
           retry_all: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
 
   web-tests:
-    needs: [initialize, docker-webtest-image, build]
-    if: needs.build.outputs.skip != 'true' && needs.initialize.outputs.web_tests == 'true'
+    needs: [initialize, docker-webtest-image, build-devel]
+    if: needs.build-devel.outputs.skip != 'true' && needs.initialize.outputs.web_tests == 'true'
     permissions: {}
     runs-on: [self-hosted, chrobalt-linux-runner]
     name: ${{ matrix.name }}_web_tests
@@ -962,8 +1021,8 @@ jobs:
           test_results_key: Blink Web Test Results ${{ github.workflow }}
 
   test-results:
-    needs: [initialize, build, on-device-test, on-host-test]
-    if: always() && needs.build.result == 'success' && needs.build.outputs.skip != 'true' && needs.initialize.outputs.expected_tests_json != '[]'
+    needs: [initialize, build-devel, on-device-test, on-host-test]
+    if: always() && needs.build-devel.result == 'success' && needs.build-devel.outputs.skip != 'true' && needs.initialize.outputs.expected_tests_json != '[]'
     permissions: {}
     runs-on: ubuntu-latest
     name: ${{ matrix.test_info.target }}
@@ -1052,8 +1111,8 @@ jobs:
           outcome: ${{ steps.test-results.outcome }}
 
   browser-test-results:
-    needs: [initialize, build, browser-test-on-host]
-    if: always() && needs.build.outputs.skip != 'true' && needs.initialize.outputs.run_browser_tests == 'true' && (needs.browser-test-on-host.result != 'skipped' && needs.browser-test-on-host.result != '')
+    needs: [initialize, build-devel, browser-test-on-host]
+    if: always() && needs.build-devel.outputs.skip != 'true' && needs.initialize.outputs.run_browser_tests == 'true' && (needs.browser-test-on-host.result != 'skipped' && needs.browser-test-on-host.result != '')
     permissions: {}
     runs-on: ubuntu-latest
     name: ${{ matrix.test_target }}
@@ -1112,6 +1171,8 @@ jobs:
     # List required jobs here.
     needs:
       - initialize
+      - build-devel
+      - build-qa
       - build
       - on-device-test
       - on-host-test

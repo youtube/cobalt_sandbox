@@ -1,0 +1,101 @@
+name: Build and Upload Cobalt
+description: Sets up workspace, builds Cobalt, and uploads build/test artifacts
+inputs:
+  targets:
+    description: "JSON list of ninja targets for Cobalt build."
+    required: true
+  enable_sccache:
+    description: "Use sccache for build acceleration."
+    default: 'false'
+  sccache_gcs_key:
+    description: "GCS SA key to read/write to bucket."
+    default: ''
+  test_package:
+    default: 'false'
+  test_e2e:
+    default: 'false'
+  test_yts:
+    default: 'false'
+  test_on_host:
+    default: 'false'
+  web_tests:
+    default: 'false'
+  test_on_device:
+    default: 'false'
+  run_api_leak_detector:
+    default: 'false'
+outputs:
+  skip:
+    description: "Set to true when the platform build was skipped."
+    value: ${{ steps.build.outputs.skip }}
+runs:
+  using: "composite"
+  steps:
+    - name: Prepare OverlayFS Workspace
+      id: overlay_workspace
+      if: ${{ !contains(matrix.platform, 'tvos') }}
+      uses: ./.github/actions/overlay_workspace
+      with:
+        path: cobalt
+        platform: ${{ matrix.platform }}
+        use_gcloud: true
+
+    - name: Runner Cache Hot
+      if: ${{ !contains(matrix.platform, 'tvos') && steps.overlay_workspace.outputs.cache_hit == 'true' }}
+      shell: bash
+      run: echo "Golden workspace found on SSD."
+    - name: Runner Cache Cold
+      if: ${{ !contains(matrix.platform, 'tvos') && steps.overlay_workspace.outputs.cache_hit != 'true' }}
+      shell: bash
+      run: echo "Golden workspace missing or corrupted. Triggered full initialization sync."
+
+    - name: Checkout
+      uses: ./.github/actions/checkout
+      with:
+        path: cobalt/src
+        ref: ${{ github.sha }}
+        fetch_depth: ${{ ( github.event_name == 'pull_request' || github.repository == 'youtube/cobalt_sandbox' ) && 2 || 0 }}
+        use_cache: true
+
+    - name: Set Up Depot Tools
+      id: setup-depot-tools
+      uses: ./.github/actions/depot_tools
+      with:
+        use_gcloud: true
+
+    - name: Build Cobalt
+      id: build
+      uses: ./.github/actions/build
+      # TODO(bug?): android debug builds are broken.
+      if: ${{ ! (contains(matrix.platform, 'android') && matrix.config == 'debug') }}
+      with:
+        targets: ${{ inputs.targets }}
+        test_targets_json_file: out/${{ matrix.platform }}_${{ matrix.config }}/test_targets.json
+        enable_sccache: ${{ inputs.enable_sccache == 'true' }}
+        sccache_gcs_key: ${{ inputs.sccache_gcs_key }}
+
+    - name: Release Package
+      if: steps.build.outputs.skip != 'true' && (matrix.config == 'qa' || matrix.config == 'gold') && (inputs.test_package == 'true' || inputs.test_e2e == 'true' || inputs.test_yts == 'true')
+      uses: ./.github/actions/package
+      with:
+        package_dir: out/test-package
+
+    - name: Upload Test Artifacts
+      if: steps.build.outputs.skip != 'true'
+      uses: ./.github/actions/upload_test_artifacts
+      with:
+        test_artifacts_key: ${{ env.TEST_ARTIFACTS_KEY }}
+        upload_on_host_test_artifacts: ${{ matrix.config == 'devel' && (inputs.test_on_host == 'true' || inputs.web_tests == 'true') }}
+        upload_on_device_test_artifacts: ${{ matrix.config == 'devel' && inputs.test_on_device == 'true' }}
+        upload_e2e_test_artifacts: ${{ matrix.config == 'qa' && (inputs.test_e2e == 'true' || inputs.test_yts == 'true') }}
+        test_targets_json_file: out/${{ matrix.platform }}_${{ matrix.config }}/test_targets.json
+        platform: ${{ matrix.platform }}
+        config: ${{ matrix.config }}
+
+    - name: Run API Leak Detector
+      uses: ./.github/actions/api_leak_detector
+      if: inputs.run_api_leak_detector == 'true' && steps.build.outputs.skip != 'true'
+
+    - name: Run Symbolize Tests
+      uses: ./.github/actions/symbolize_test
+      if: steps.build.outputs.skip != 'true' && matrix.platform == 'linux-x64x11' && matrix.config == 'devel'
