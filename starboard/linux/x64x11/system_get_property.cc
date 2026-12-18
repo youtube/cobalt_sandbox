@@ -24,3 +24,5 @@ bool SbSystemGetProperty(SbSystemPropertyId property_id,
   return starboard::GetSystemPropertyLinux(property_id, out_value,
                                            value_length);
 }
+
+// platform_skipping E2E test (linux-only)
