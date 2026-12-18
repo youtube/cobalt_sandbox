@@ -181,3 +181,5 @@ bool SbSystemGetProperty(SbSystemPropertyId property_id,
 
   return false;
 }
+
+// platform_skipping E2E test (android-only)
