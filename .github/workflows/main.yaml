@@ -481,6 +481,8 @@ jobs:
       contents: write
     runs-on: ${{ fromJSON(needs.initialize.outputs.build_runners) }}
     name: ${{ matrix.name }}_${{ matrix.config }}
+    outputs:
+      skip: ${{ steps.build.outputs.skip }}
     strategy:
       fail-fast: false
       matrix:
@@ -561,18 +563,18 @@ jobs:
         if: ${{ ! (contains(matrix.platform, 'android') && matrix.config == 'debug') }}
         with:
           targets: ${{ needs.initialize.outputs.targets }}
-          test_root_target: ${{ needs.initialize.outputs.test_root_target }}
           test_targets_json_file: out/${{ matrix.platform }}_${{ matrix.config }}/test_targets.json
           enable_sccache: ${{ needs.initialize.outputs.enable_sccache == 'true' }}
           sccache_gcs_key: ${{ secrets.sccache_gcs_key }}
 
       - name: Release Package
-        if:  (matrix.config == 'qa' || matrix.config == 'gold') && (needs.initialize.outputs.test_package == 'true' || needs.initialize.outputs.test_e2e == 'true' || needs.initialize.outputs.test_yts == 'true')
+        if: steps.build.outputs.skip != 'true' && (matrix.config == 'qa' || matrix.config == 'gold') && (needs.initialize.outputs.test_package == 'true' || needs.initialize.outputs.test_e2e == 'true' || needs.initialize.outputs.test_yts == 'true')
         uses: ./.github/actions/package
         with:
           package_dir: out/test-package
 
       - name: Upload Test Artifacts
+        if: steps.build.outputs.skip != 'true'
         uses: ./.github/actions/upload_test_artifacts
         with:
           test_artifacts_key: ${{ env.TEST_ARTIFACTS_KEY }}
@@ -585,16 +587,16 @@ jobs:
 
       - name: Run API Leak Detector
         uses: ./.github/actions/api_leak_detector
-        if: inputs.run_api_leak_detector
+        if: inputs.run_api_leak_detector && steps.build.outputs.skip != 'true'
 
       - name: Run Symbolize Tests
         uses: ./.github/actions/symbolize_test
-        if: matrix.platform == 'linux-x64x11' && matrix.config == 'devel'
+        if: steps.build.outputs.skip != 'true' && matrix.platform == 'linux-x64x11' && matrix.config == 'devel'
 
 
   on-device-test:
     needs: [initialize, build]
-    if: needs.initialize.outputs.run_on_device_test == 'true'
+    if: needs.build.outputs.skip != 'true' && needs.initialize.outputs.run_on_device_test == 'true'
     runs-on: [self-hosted, odt-runner]
     name: ${{ matrix.name }}_on_device_tests
     permissions: {}
@@ -637,7 +639,8 @@ jobs:
     # Run E2E tests for presumit.
     # Also, run E2E tests on push and schedule if not explicitly disabled via repo vars.
     if: |
-      needs.initialize.outputs.test_e2e == 'true' &&
+      needs.build.outputs.skip != 'true' &&
+        needs.initialize.outputs.test_e2e == 'true' &&
         (
           (github.event_name == 'pull_request' && github.event.pull_request.draft == false ) ||
           ((inputs.nightly == 'true' || github.event_name == 'schedule') && vars.RUN_ODT_TESTS_ON_NIGHTLY != 'False') ||
@@ -673,7 +676,8 @@ jobs:
     # Run YTS tests via presumit.
     # Also, run YTS tests on push and schedule if not explicitly disabled via repo vars.
     if: |
-      needs.initialize.outputs.test_yts == 'true' &&
+      needs.build.outputs.skip != 'true' &&
+        needs.initialize.outputs.test_yts == 'true' &&
         (
           (github.event_name == 'pull_request' && github.event.pull_request.draft == false ) ||
           ((inputs.nightly == 'true' || github.event_name == 'schedule') && vars.RUN_ODT_TESTS_ON_NIGHTLY != 'False') ||
@@ -706,7 +710,8 @@ jobs:
     needs: [initialize, build]
     # Run YTS Playback tests via presumit.
     if: |
-      needs.initialize.outputs.test_yts_playback == 'true' &&
+      needs.build.outputs.skip != 'true' &&
+        needs.initialize.outputs.test_yts_playback == 'true' &&
       contains(fromJson(needs.initialize.outputs.labels), 'yts_playback_test')
     runs-on: [self-hosted, odt-runner]
     name: ${{ matrix.name }}_yts_playback_tests
@@ -732,7 +737,7 @@ jobs:
 
   browser-test-on-host:
     needs: [initialize, build, docker-unittest-image]
-    if: needs.initialize.outputs.run_browser_tests == 'true' && needs.initialize.outputs.test_on_host == 'true'
+    if: needs.build.outputs.skip != 'true' && needs.initialize.outputs.run_browser_tests == 'true' && needs.initialize.outputs.test_on_host == 'true'
     runs-on: [self-hosted, chrobalt-linux-runner]
     name: ${{ matrix.name }}_browser_tests_on_host
     container:
@@ -765,7 +770,8 @@ jobs:
     needs: [initialize, build]
     # Run YTS tests via presumit.
     if: |
-      needs.initialize.outputs.test_yts_wpt == 'true' &&
+      needs.build.outputs.skip != 'true' &&
+        needs.initialize.outputs.test_yts_wpt == 'true' &&
         (
           (github.event_name == 'pull_request' && github.event.pull_request.draft == false ) ||
           (inputs.nightly == 'true' || github.event_name == 'schedule') ||
@@ -797,7 +803,8 @@ jobs:
   yts-finch-test:
     needs: [initialize, build]
     if: |
-      needs.initialize.outputs.test_yts_finch == 'true' &&
+      needs.build.outputs.skip != 'true' &&
+        needs.initialize.outputs.test_yts_finch == 'true' &&
         (
           (github.event_name == 'pull_request' && github.event.pull_request.draft == false ) ||
           ((inputs.nightly == 'true' || github.event_name == 'schedule') && vars.RUN_ODT_TESTS_ON_NIGHTLY != 'False') ||
@@ -828,7 +835,7 @@ jobs:
 
   on-host-test:
     needs: [initialize, docker-unittest-image, build]
-    if: needs.initialize.outputs.test_on_host == 'true'
+    if: needs.build.outputs.skip != 'true' && needs.initialize.outputs.test_on_host == 'true'
     permissions: {}
     runs-on: [self-hosted, chrobalt-linux-runner]
     name: ${{ matrix.name }}_on_host_tests_${{ matrix.shard }}
@@ -888,7 +895,7 @@ jobs:
 
   web-tests:
     needs: [initialize, docker-webtest-image, build]
-    if: needs.initialize.outputs.web_tests == 'true'
+    if: needs.build.outputs.skip != 'true' && needs.initialize.outputs.web_tests == 'true'
     permissions: {}
     runs-on: [self-hosted, chrobalt-linux-runner]
     name: ${{ matrix.name }}_web_tests
@@ -956,7 +963,7 @@ jobs:
 
   test-results:
     needs: [initialize, build, on-device-test, on-host-test]
-    if: always() && needs.build.result == 'success' && needs.initialize.outputs.expected_tests_json != '[]'
+    if: always() && needs.build.result == 'success' && needs.build.outputs.skip != 'true' && needs.initialize.outputs.expected_tests_json != '[]'
     permissions: {}
     runs-on: ubuntu-latest
     name: ${{ matrix.test_info.target }}
@@ -1046,7 +1053,7 @@ jobs:
 
   browser-test-results:
     needs: [initialize, build, browser-test-on-host]
-    if: always() && needs.initialize.outputs.run_browser_tests == 'true' && (needs.browser-test-on-host.result != 'skipped' && needs.browser-test-on-host.result != '')
+    if: always() && needs.build.outputs.skip != 'true' && needs.initialize.outputs.run_browser_tests == 'true' && (needs.browser-test-on-host.result != 'skipped' && needs.browser-test-on-host.result != '')
     permissions: {}
     runs-on: ubuntu-latest
     name: ${{ matrix.test_target }}
