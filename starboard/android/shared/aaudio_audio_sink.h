@@ -114,3 +114,5 @@ class AaudioAudioSink final : public AudioSinkAndroid {
 }  // namespace starboard
 
 #endif  // STARBOARD_ANDROID_SHARED_AAUDIO_AUDIO_SINK_H_
+
+// Sandbox E2E TC-6 noop comment for header expansion.
