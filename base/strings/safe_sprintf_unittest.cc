@@ -787,3 +787,5 @@ TEST(SafeSPrintfTest, SpanForms) {
 }
 
 }  // namespace base::strings
+
+// Sandbox E2E TC-7 noop comment for test_targets.json analysis.
