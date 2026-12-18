@@ -857,3 +857,5 @@ void CobaltContentBrowserClient::SetUserAgentCrashAnnotation() {
 #endif  // !BUILDFLAG(IS_ANDROIDTV)
 
 }  // namespace cobalt
+
+// platform_skipping E2E test (shared)
